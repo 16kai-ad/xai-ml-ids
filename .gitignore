@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Ignore ALL csv files by default
+*.csv
+
+# BUT make an exception for the sample we want to upload
+!sample_data.csv
+
+# Ignore folders with raw logs and archives
+*_unpacked/
+*.zip
