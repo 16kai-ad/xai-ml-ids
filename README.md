@@ -44,6 +44,18 @@ The inference layer (`src/ml_worker.py`) is built as a containerized **FastAPI**
 * **In-Memory Deduplication (`TTLCache`):** Uses SHA-256 payload hashing with configurable TTL (`CACHE_TTL_SECONDS=300`) to eliminate redundant inference on repeated log bursts without requiring external Redis infrastructure.
 * **Explainable Output & Severity Mapping:** Every response provides `confidence`, `attack_type`, `severity` (`info` to `critical`), regex-extracted `highlights`, and top ranked `factors` with numerical impact scores.
 
+## 4. Reproducibility & Experimental Protocol
+
+To guarantee full experimental reproducibility across training and inference stages, all data transformations, hyperparameters, and model artifacts are versioned and deterministic:
+
+* **End-to-End Experimental Pipeline:** The complete research workflow—from exploratory data analysis to model serialization—is documented across six sequential Jupyter notebooks (`01_data_exploration.ipynb` through `06_network_experiment.ipynb`).
+* **Self-Contained Serialization Bundles:** Each production artifact (`models/linux_bundle.pkl`, `models/windows_bundle.pkl`, `models/network_bundle.pkl`) encapsulates not only the trained CatBoost estimators, but also fitted `Drain3` template miners, `PCA` projections, `char`/`word` TF-IDF vectorizers, `SGDClassifier` token explainers, feature default mappings, and F1-calibrated decision thresholds.
+* **Deterministic Environment & Dependency Pinning:** Runtime dependencies are strictly pinned in `requirements.txt` (including `drain3==0.9.11` and `cachetools==4.2.1` to preserve exact binary deserialization compatibility) and packaged into a reproducible `python:3.11-slim` container image (`Dockerfile`).
+* **Reproducing Experiments from Scratch:**
+  1. Clone the repository and install dependencies (`pip install -r requirements.txt`).
+  2. Execute notebooks `01` through `03` to preprocess raw telemetry and generate Drain3 + `bert-base-multilingual-cased` features.
+  3. Run domain training notebooks `04_linux_v2_experiment.ipynb`, `05_windows_experiment.ipynb`, and `06_network_experiment.ipynb` to retrain classifiers, regenerate evaluation plots (`plots/`), and export updated `.pkl` bundles.
+     
 ## Repository Structure
 
 ```text
