@@ -231,8 +231,3 @@ __marimo__/
 # Ignore folders with raw logs and archives
 *_unpacked/
 *.zip
-*.parquet
-*.csv
-*.pcap
-__pycache__/
-.env
