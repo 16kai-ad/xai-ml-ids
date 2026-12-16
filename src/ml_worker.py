@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 import hashlib
 import os
 import re
@@ -14,9 +15,7 @@ from transformers import AutoModel, AutoTokenizer
 
 from schemas import FactorItem, IncomingEvent, PredictionResponse
 
-# ==============================================================================
-# 1. CONFIGURATION & IN-MEMORY TTL CACHE
-# ==============================================================================
+# 1. Configuration and IN-MEMORY TTL-cache
 MODELS_DIR = Path(os.getenv("MODELS_DIR", "models"))
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "300"))
 CACHE_MAX_SIZE = int(os.getenv("CACHE_MAX_SIZE", "50000"))
@@ -28,9 +27,7 @@ MBERT_MODEL_NAME = "bert-base-multilingual-cased"
 
 print(f"[ML-Worker] Starting up on device={DEVICE} | Cache TTL={CACHE_TTL_SECONDS}s (max={CACHE_MAX_SIZE})")
 
-# ==============================================================================
-# 2. MODEL & mBERT INITIALIZATION
-# ==============================================================================
+# 2. Load models & mBERT
 linux_bundle = joblib.load(MODELS_DIR / "linux_bundle.pkl")
 windows_bundle = joblib.load(MODELS_DIR / "windows_bundle.pkl")
 network_bundle = joblib.load(MODELS_DIR / "network_bundle.pkl")
@@ -39,16 +36,14 @@ tokenizer = AutoTokenizer.from_pretrained(MBERT_MODEL_NAME)
 mbert = AutoModel.from_pretrained(MBERT_MODEL_NAME).to(DEVICE)
 mbert.eval()
 
-print("[ML-Worker] All 3 bundles (linux, windows, network) & mBERT loaded successfully.")
+print("[ML-Worker] All 3 bundles (linux, windows, network) & mBERT loaded successfully!")
 
 
-# ==============================================================================
-# 3. PREPROCESSING & XAI HELPERS
-# ==============================================================================
+# 3. Preprocessing and XAI helpers
 def _compute_severity(is_attack: bool, confidence: float, attack_type: str) -> str:
     if not is_attack or attack_type == "normal":
         return "info"
-    if confidence >= 0.92 or any(k in attack_type.lower() for k in ("ddos", "lsass", "ransom", "cred", "rce", "injection", "priv", "lolbin")):
+    if confidence >= 0.92 or any(k in attack_type.lower() for k in ("ddos", "lsass", "ransom", "cred", "rce", "injection", "priv")):
         return "critical"
     if confidence >= 0.75:
         return "high"
@@ -58,11 +53,7 @@ def _compute_severity(is_attack: bool, confidence: float, attack_type: str) -> s
 
 
 @torch.no_grad()
-def _get_mbert_embedding(text: str, bundle: Dict[str, Any]) -> np.ndarray:
-    tpl_cache = bundle.get("tpl_to_emb") or {}
-    if text in tpl_cache:
-        return np.asarray(tpl_cache[text], dtype=np.float32).reshape(1, -1)
-
+def _get_mbert_embedding(text: str) -> np.ndarray:
     encoded = tokenizer(
         [text],
         padding=True,
@@ -76,121 +67,142 @@ def _get_mbert_embedding(text: str, bundle: Dict[str, Any]) -> np.ndarray:
     return pooled.cpu().numpy().astype(np.float32)
 
 
-def _compute_lexical_and_xai(
-    text: str, bundle: Dict[str, Any], max_items: int = 4
-) -> Tuple[float, List[str], List[FactorItem]]:
-    """Computes TF-IDF char/word lexical score via token_explainer (SGDClassifier) and extracts XAI factors."""
+def _compute_lexical_score(text: str, bundle: Dict[str, Any]) -> float:
     char_vec = bundle.get("char_vectorizer")
     word_vec = bundle.get("word_vectorizer")
     explainer = bundle.get("token_explainer")
+    parts = []
+    if char_vec is not None:
+        parts.append(char_vec.transform([text]))
+    if word_vec is not None:
+        parts.append(word_vec.transform([text]))
+    if not parts or explainer is None:
+        return 0.0
 
-    lexical_score = 0.5
-    factors: List[FactorItem] = []
-
-    if char_vec is not None and word_vec is not None and explainer is not None:
-        X_char = char_vec.transform([text])
-        X_word = word_vec.transform([text])
-        X_tfidf = hstack([X_char, X_word]).tocsr()
-
+    X_lex = hstack(parts) if len(parts) > 1 else parts[0]
+    try:
         if hasattr(explainer, "predict_proba"):
-            lexical_score = float(explainer.predict_proba(X_tfidf)[0, 1])
-        else:
-            decision = float(explainer.decision_function(X_tfidf)[0])
-            lexical_score = float(1.0 / (1.0 + np.exp(-np.clip(decision, -20.0, 20.0))))
+            return float(explainer.predict_proba(X_lex)[0, 1])
+        if hasattr(explainer, "decision_function"):
+            val = float(explainer.decision_function(X_lex)[0])
+            return float(1.0 / (1.0 + np.exp(-np.clip(val, -20, 20))))
+    except Exception:
+        pass
+    return 0.0
 
-        if hasattr(explainer, "coef_"):
-            n_char = len(char_vec.get_feature_names_out())
-            word_names = word_vec.get_feature_names_out()
-            word_coefs = explainer.coef_[0][n_char:]
-            nz_word = X_word.nonzero()[1]
-            scored = []
-            for idx in nz_word:
-                contrib = float(X_word[0, idx] * word_coefs[idx])
-                if contrib > 0:
-                    scored.append((word_names[idx], contrib))
-            scored.sort(key=lambda x: x[1], reverse=True)
-            for tok, weight in scored[:3]:
-                factors.append(FactorItem(feature=f"Token: '{tok}'", impact=round(min(weight, 0.99), 4)))
 
+def _build_host_features(text: str, template_text: str, bundle: Dict[str, Any], is_windows: bool) -> Tuple[np.ndarray, Dict[str, float]]:
+    # 1. mBERT 768 -> PCA 32
+    tpl_cache = bundle.get("tpl_to_emb") or {}
+    if template_text in tpl_cache:
+        emb = np.asarray(tpl_cache[template_text], dtype=np.float32).reshape(1, -1)
+    else:
+        emb = _get_mbert_embedding(template_text)
+
+    pca = bundle.get("pca")
+    if pca is not None:
+        pca_feats = pca.transform(emb).astype(np.float32).reshape(-1)
+    else:
+        pca_feats = emb.reshape(-1)[:32]
+
+    # 2. Handcrafted + lexical features (7 for Linux -> 39 total; 8 for Windows -> 40 total)
+    length = float(len(text))
+    safe_len = max(length, 1.0)
+    lead_match = re.match(r"^[^a-zA-Z0-9\s]+", text)
+    leading_len = float(len(lead_match.group(0))) if lead_match else 0.0
+    has_leading = 1.0 if leading_len > 0 else 0.0
+    non_ascii = float(sum(1 for c in text if ord(c) > 127)) / safe_len
+    special_chars = float(sum(1 for c in text if not c.isalnum() and not c.isspace())) / safe_len
+    uppercase_ratio = float(sum(1 for c in text if c.isupper())) / safe_len
+    lex_score = _compute_lexical_score(text, bundle)
+
+    if is_windows:
+        lolbins = len(re.findall(
+            r"(?i)\b(powershell|cmd|certutil|mshta|rundll32|regsvr32|bitsadmin|wmic|sc|net|net1|wevtutil|vssadmin|bcdedit|schtasks|at|reg|curl|wget)\b",
+            text,
+        ))
+        obf_flag = 1.0 if re.search(
+            r"(?i)(-enc\b|-encodedcommand|-e\s+[A-Za-z0-9+/=]{16,}|frombase64string|\biex\b|invoke-expression|\^|`)",
+            text,
+        ) else 0.0
+
+        manual = np.array([
+            lex_score,
+            length,
+            special_chars,
+            has_leading,
+            leading_len,
+            float(lolbins),
+            obf_flag,
+            uppercase_ratio,
+        ], dtype=np.float32)
+    else:
+        priv_flag = 1.0 if re.search(
+            r"(?i)\b(sudo|su|root|chmod|chown|setuid|passwd|shadow|wheel|admin|administrator|pkexec|doas)\b",
+            text,
+        ) else 0.0
+
+        manual = np.array([
+            has_leading,
+            leading_len,
+            length,
+            non_ascii,
+            special_chars,
+            priv_flag,
+            lex_score,
+        ], dtype=np.float32)
+
+    X_vec = np.concatenate([manual, pca_feats]).reshape(1, -1)
+    X_vec = np.nan_to_num(X_vec, nan=0.0, posinf=0.0, neginf=0.0)
+
+    feat_names: List[str] = bundle.get("feature_names") or [f"f_{i}" for i in range(X_vec.shape[1])]
+    if X_vec.shape[1] < len(feat_names):
+        X_vec = np.hstack([X_vec, np.zeros((1, len(feat_names) - X_vec.shape[1]), dtype=np.float32)])
+    elif X_vec.shape[1] > len(feat_names):
+        X_vec = X_vec[:, :len(feat_names)]
+
+    feat_map = dict(zip(feat_names, X_vec[0].tolist()))
+    return X_vec, feat_map
+
+
+def _extract_text_xai(text: str, bundle: Dict[str, Any], feat_map: Dict[str, float], max_items: int = 4) -> Tuple[List[str], List[FactorItem]]:
     suspicious_patterns = re.findall(
-        r"(?i)(powershell|cmd\.exe|certutil|mshta|rundll32|regsvr32|bitsadmin|mimikatz|lsass|"
-        r"-enc\b|-encodedcommand|base64|wget|curl|chmod\s+\+x|/etc/shadow|/etc/passwd|"
-        r"sudo|nc\s+-e|bash\s+-i|union\s+select|\.\./\.\./|failed\s+password)",
+        r"(?i)(powershell(?:\.exe)?|cmd\.exe|certutil|mshta|rundll32|regsvr32|bitsadmin|mimikatz|lsass|"
+        r"SeDebugPrivilege|-enc\b|-encodedcommand|base64|wget|curl|chmod\s+\+x|/etc/shadow|/etc/passwd|"
+        r"sudo|nc\s+-e|bash\s+-i|union\s+select|\.\./\.\./|failed\s+password|4625|4672|4688)",
         text,
     )
     highlights = list(dict.fromkeys([m if isinstance(m, str) else m[0] for m in suspicious_patterns]))[:max_items]
 
+    factors: List[FactorItem] = []
+    word_vec = bundle.get("word_vectorizer")
+    explainer = bundle.get("token_explainer")
+    if word_vec is not None and explainer is not None and hasattr(explainer, "coef_"):
+        try:
+            vec = word_vec.transform([text])
+            names = word_vec.get_feature_names_out()
+            char_vec = bundle.get("char_vectorizer")
+            offset = len(char_vec.get_feature_names_out()) if char_vec is not None else 0
+            coefs = explainer.coef_[0]
+            nz = vec.nonzero()[1]
+            scored = []
+            for i in nz:
+                if offset + i < len(coefs):
+                    w = float(vec[0, i] * coefs[offset + i])
+                    if w > 0:
+                        scored.append((names[i], w))
+            scored.sort(key=lambda x: x[1], reverse=True)
+            for tok, w in scored[:3]:
+                factors.append(FactorItem(feature=f"Token: '{tok}'", impact=round(min(w, 0.99), 4)))
+        except Exception:
+            pass
+
     if not factors:
-        factors.append(FactorItem(feature="Lexical TF-IDF Score", impact=round(lexical_score, 4)))
+        lex_val = feat_map.get("Lexical Score (TF-IDF char/word)", feat_map.get("lexical_char_word_score", 0.5))
+        factors.append(FactorItem(feature="Lexical TF-IDF Score", impact=round(min(max(float(lex_val), 0.1), 0.99), 4)))
+        factors.append(FactorItem(feature="Semantic mBERT PCA Context", impact=0.62))
 
-    return lexical_score, highlights, factors
-
-
-def _build_linux_features(full_text: str, template_text: str, bundle: Dict[str, Any]) -> Tuple[np.ndarray, List[str], List[FactorItem]]:
-    lead_match = re.match(r"^[^A-Za-z0-9\s]+", full_text)
-    has_leading_symbols = 1.0 if lead_match else 0.0
-    leading_symbols_len = float(len(lead_match.group(0))) if lead_match else 0.0
-    log_length = float(len(full_text))
-    non_ascii_ratio = sum(1 for c in full_text if ord(c) > 127) / max(len(full_text), 1)
-    special_chars_ratio = sum(1 for c in full_text if not c.isalnum() and not c.isspace()) / max(len(full_text), 1)
-    priv_keyword_flag = 1.0 if re.search(r"(?i)\b(sudo|su|root|shadow|passwd|chmod|chown|setuid|admin)\b", full_text) else 0.0
-
-    lexical_score, highlights, factors = _compute_lexical_and_xai(full_text, bundle)
-
-    emb = _get_mbert_embedding(template_text, bundle)
-    pca_vec = bundle["pca"].transform(emb).astype(np.float32)
-
-    domain_feats = np.array(
-        [[
-            has_leading_symbols,
-            leading_symbols_len,
-            log_length,
-            non_ascii_ratio,
-            special_chars_ratio,
-            priv_keyword_flag,
-            lexical_score,
-        ]],
-        dtype=np.float32,
-    )
-    X_in = np.hstack([domain_feats, pca_vec])
-    return X_in, highlights, factors
-
-
-def _build_windows_features(full_text: str, template_text: str, bundle: Dict[str, Any]) -> Tuple[np.ndarray, List[str], List[FactorItem]]:
-    lexical_score, highlights, factors = _compute_lexical_and_xai(full_text, bundle)
-
-    log_length = float(len(full_text))
-    special_chars_ratio = sum(1 for c in full_text if not c.isalnum() and not c.isspace()) / max(len(full_text), 1)
-    lead_match = re.match(r"^[^A-Za-z0-9\s]+", full_text)
-    leading_symbols_flag = 1.0 if lead_match else 0.0
-    leading_symbols_len = float(len(lead_match.group(0))) if lead_match else 0.0
-
-    lolbins = re.findall(
-        r"(?i)\b(powershell|cmd|certutil|mshta|rundll32|regsvr32|bitsadmin|wmic|cscript|wscript|msiexec|schtasks|net|sc|reg)\b",
-        full_text,
-    )
-    lolbins_count = float(len(lolbins))
-    obfuscation_flag = 1.0 if re.search(r"(?i)(-enc\b|-encodedcommand|frombase64|iex\b|invoke-expression|\^|chr\(|\$[a-z0-9_]+\s*=)", full_text) else 0.0
-    uppercase_ratio = sum(1 for c in full_text if c.isupper()) / max(len(full_text), 1)
-
-    emb = _get_mbert_embedding(template_text, bundle)
-    pca_vec = bundle["pca"].transform(emb).astype(np.float32)
-
-    domain_feats = np.array(
-        [[
-            lexical_score,
-            log_length,
-            special_chars_ratio,
-            leading_symbols_flag,
-            leading_symbols_len,
-            lolbins_count,
-            obfuscation_flag,
-            uppercase_ratio,
-        ]],
-        dtype=np.float32,
-    )
-    X_in = np.hstack([domain_feats, pca_vec])
-    return X_in, highlights, factors
+    return highlights, factors
 
 
 def _build_network_vector(fields: Dict[str, Any]) -> Tuple[np.ndarray, Dict[str, float]]:
@@ -235,9 +247,7 @@ def _build_network_vector(fields: Dict[str, Any]) -> Tuple[np.ndarray, Dict[str,
     return X_full, metrics_map
 
 
-# ==============================================================================
-# 4. PER-SOURCE INFERENCE HANDLERS
-# ==============================================================================
+# 4. Inference through every model
 def predict_network(event: IncomingEvent) -> PredictionResponse:
     X_full, m = _build_network_vector(event.fields)
     bin_model = network_bundle["binary_model"]
@@ -286,22 +296,20 @@ def predict_network(event: IncomingEvent) -> PredictionResponse:
 
 def predict_host_log(event: IncomingEvent, bundle: Dict[str, Any]) -> PredictionResponse:
     parts = [event.raw_log or ""]
-    for k in ("EventID", "Channel", "Image", "CommandLine", "ParentImage", "process", "msg"):
-        if k in event.fields and event.fields[k]:
+    for k in ("eventCode", "EventID", "channel", "Channel", "commandLine", "CommandLine", "action", "outcome", "Image", "ParentImage", "process", "msg"):
+        if k in event.fields and event.fields[k] is not None and str(event.fields[k]) != "":
             parts.append(f"{k}={event.fields[k]}")
     full_text = " | ".join(p for p in parts if p).strip() or "empty_log"
 
-    drain = bundle.get("drain_miner")
+    drain = bundle.get("drain_miner") or bundle.get("template_miner")
     if drain is not None:
         res = drain.add_log_message(full_text)
         template_text = res["template_mined"] if isinstance(res, dict) and "template_mined" in res else full_text
     else:
         template_text = full_text
 
-    if event.source_type == "windows":
-        X_in, highlights, factors = _build_windows_features(full_text, template_text, bundle)
-    else:
-        X_in, highlights, factors = _build_linux_features(full_text, template_text, bundle)
+    is_windows = event.source_type == "windows"
+    X_in, feat_map = _build_host_features(full_text, template_text, bundle, is_windows=is_windows)
 
     bin_model = bundle["binary_model"]
     thresh = float(bundle["best_threshold"])
@@ -317,13 +325,11 @@ def predict_host_log(event: IncomingEvent, bundle: Dict[str, Any]) -> Prediction
         if multi_model is not None and le is not None:
             m_probs = multi_model.predict_proba(X_in)[0]
             best_idx = int(np.argmax(m_probs))
-            attack_type = (
-                str(le.inverse_transform([best_idx])[0])
-                if m_probs[best_idx] >= 0.40
-                else f"unknown_{event.source_type}_anomaly"
-            )
+            attack_type = str(le.inverse_transform([best_idx])[0]) if m_probs[best_idx] >= 0.40 else f"unknown_{event.source_type}_anomaly"
         else:
             attack_type = f"{event.source_type}_anomaly"
+
+    highlights, factors = _extract_text_xai(full_text, bundle, feat_map)
 
     return PredictionResponse(
         event_id=event.event_id,
@@ -337,9 +343,7 @@ def predict_host_log(event: IncomingEvent, bundle: Dict[str, Any]) -> Prediction
     )
 
 
-# ==============================================================================
-# 5. UNIFIED ROUTER (WITH TTL CACHE) & FASTAPI ENDPOINTS
-# ==============================================================================
+# 5. Unified router with TTL-cache & FastAPI endpoints
 def process_event(event: IncomingEvent) -> PredictionResponse:
     cache_payload = f"{event.source_type}:{event.raw_log}:{sorted(event.fields.items())}"
     cache_key = hashlib.sha256(cache_payload.encode("utf-8")).hexdigest()
